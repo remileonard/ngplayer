@@ -1,17 +1,25 @@
-/* ngPlayer - Quick Look preview of a module: what the file says about itself, its first pattern, the waveform of the render and a player */
+/* ngPlayer - Quick Look preview of a module: plays it at once, with what the file says about itself, its first pattern and the waveform */
 #import <Cocoa/Cocoa.h>
 #import <Quartz/Quartz.h>
 #import <AVFoundation/AVFoundation.h>
+#include <stdatomic.h>
 #include "song.h"
 
 #define RATE 44100
-#define MAX_SEC 180
+#define MAX_SEC 600
 #define MAX_CH 16
-#define NPEAK 800
+#define CHUNK (RATE / 10)                 /* one waveform peak per chunk */
+#define NPEAK (MAX_SEC * 10)
+
+typedef struct {
+    int16_t *pcm;                         /* stereo frames, rendered ahead of the playback */
+    float peaks[NPEAK];
+    _Atomic size_t frames, pos;
+    _Atomic int done, playing, cancel;
+} NGStream;
 
 @interface NGWaveView : NSView
-@property (nonatomic, strong) NSData *peaks;   /* NPEAK floats 0..1 */
-@property (nonatomic) double progress;         /* 0..1 */
+@property (nonatomic) NGStream *stream;
 @property (nonatomic, copy) void (^onSeek)(double);
 @end
 
@@ -21,12 +29,15 @@
     NSRect b = self.bounds;
     [[NSColor colorWithWhite:0.10 alpha:1] setFill];
     [[NSBezierPath bezierPathWithRoundedRect:b xRadius:8 yRadius:8] fill];
-    const float *pk = self.peaks.bytes; NSUInteger n = self.peaks.length / sizeof(float);
+    NGStream *st = self.stream;
+    size_t frames = st ? st->frames : 0, n = (frames + CHUNK - 1) / CHUNK;
     if (!n) return;
-    CGFloat mid = NSMidY(b), h = b.size.height / 2 - 6, w = b.size.width / n, px = b.size.width * self.progress;
+    float top = 1e-6f;
+    for (size_t i = 0; i < n; i++) if (st->peaks[i] > top) top = st->peaks[i];
+    CGFloat mid = NSMidY(b), h = b.size.height / 2 - 6, w = b.size.width / n, px = b.size.width * (double)st->pos / frames;
     NSColor *played = [NSColor colorWithRed:0.36 green:0.78 blue:1 alpha:1], *rest = [NSColor colorWithWhite:0.45 alpha:1];
-    for (NSUInteger i = 0; i < n; i++) {
-        CGFloat x = i * w, a = MAX(1, pk[i] * h);
+    for (size_t i = 0; i < n; i++) {
+        CGFloat x = i * w, a = MAX(1, st->peaks[i] / top * h);
         [(x < px ? played : rest) setFill];
         NSRectFill(NSMakeRect(x, mid - a, MAX(1, w - 0.5), 2 * a));
     }
@@ -45,7 +56,8 @@
 @end
 
 @implementation NGPreviewViewController {
-    AVAudioPlayer *_player;
+    NGStream *_st;
+    AVAudioEngine *_engine;
     NGWaveView *_wave;
     NSButton *_play;
     NSTextField *_time;
@@ -110,16 +122,6 @@ static NSAttributedString *pattern_text(Song *s) {
     return out;
 }
 
-static NSData *wav_data(const int16_t *pcm, size_t frames) {
-    uint32_t dl = (uint32_t)(frames * 4);
-    NSMutableData *d = [NSMutableData dataWithCapacity:44 + dl];
-    struct __attribute__((packed)) { char riff[4]; uint32_t size; char wavefmt[8]; uint32_t fl; uint16_t fmt, ch; uint32_t rate, bps; uint16_t align, bits; char data[4]; uint32_t dl; } h = {
-        {'R','I','F','F'}, 36 + dl, {'W','A','V','E','f','m','t',' '}, 16, 1, 2, RATE, RATE * 4, 4, 16, {'d','a','t','a'}, dl };
-    [d appendBytes:&h length:sizeof h];
-    [d appendBytes:pcm length:dl];
-    return d;
-}
-
 - (void)preparePreviewOfFileAtURL:(NSURL *)url completionHandler:(void (^)(NSError *))handler {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         char err[200] = "";
@@ -134,59 +136,81 @@ static NSData *wav_data(const int16_t *pcm, size_t frames) {
         NSMutableArray *extra = [NSMutableArray array];
         for (int i = 0; i < si.nextra && i < SONG_INFO_LINES; i++) [extra addObject:str(si.extra[i])];
         NSAttributedString *pat = pattern_text(s);
-
-        size_t cap = (size_t)RATE * MAX_SEC, tot = 0;
-        int16_t *pcm = malloc(cap * 4);
-        while (pcm && tot < cap) {
-            int k = song_render(s, pcm + tot * 2, (int)MIN((size_t)4096, cap - tot));
-            if (k <= 0) break;
-            tot += (size_t)k;
-        }
-        song_close(s);
-        NSMutableData *peaks = [NSMutableData dataWithLength:NPEAK * sizeof(float)];
-        float *pk = peaks.mutableBytes, top = 1e-6f;
-        for (size_t i = 0; tot && i < tot; i++) {
-            size_t b = i * NPEAK / tot;
-            float a = (abs(pcm[2 * i]) + abs(pcm[2 * i + 1])) / 65536.0f;
-            if (a > pk[b]) pk[b] = a;
-            if (a > top) top = a;
-        }
-        for (int i = 0; i < NPEAK; i++) pk[i] /= top;
-        NSData *wav = tot ? wav_data(pcm, tot) : nil;
-        free(pcm);
-
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self buildWithTitle:title sub:sub extra:extra pattern:pat peaks:peaks wav:wav];
+            [self buildWithTitle:title sub:sub extra:extra pattern:pat];
+            [self startSong:s];
             handler(nil);
         });
     });
 }
 
-- (void)buildWithTitle:(NSString *)title sub:(NSString *)sub extra:(NSArray *)extra pattern:(NSAttributedString *)pat peaks:(NSData *)peaks wav:(NSData *)wav {
+- (void)startSong:(Song *)s {
+    _st = calloc(1, sizeof *_st);
+    size_t cap = (size_t)RATE * MAX_SEC;
+    _st->pcm = malloc(cap * 4);
+    _wave.stream = _st;
+    NGStream *st = _st;
+
+    /* render ahead in the background; the playback starts as soon as the first chunk is there */
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        while (!st->cancel && st->frames < cap) {
+            size_t f0 = st->frames; int want = (int)MIN((size_t)CHUNK, cap - f0), got = 0;
+            while (got < want) { int k = song_render(s, st->pcm + (f0 + got) * 2, want - got); if (k <= 0) break; got += k; }
+            float pk = 0;
+            for (int i = 0; i < got * 2; i++) { float a = abs(st->pcm[f0 * 2 + i]) / 32768.0f; if (a > pk) pk = a; }
+            st->peaks[f0 / CHUNK] = pk;
+            st->frames = f0 + got;
+            if (got < want) break;
+        }
+        song_close(s);
+        st->done = 1;
+        (void)self;                       /* keeps the controller (and the stream it frees) alive until the render ends */
+    });
+
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:RATE channels:2];
+    AVAudioSourceNode *src = [[AVAudioSourceNode alloc] initWithFormat:fmt renderBlock:^OSStatus(BOOL *silence, const AudioTimeStamp *ts, AVAudioFrameCount n, AudioBufferList *abl) {
+        float *L = abl->mBuffers[0].mData, *R = abl->mNumberBuffers > 1 ? abl->mBuffers[1].mData : NULL;
+        size_t pos0 = st->pos, pos = pos0, have = st->frames;
+        int play = st->playing;
+        for (AVAudioFrameCount i = 0; i < n; i++) {
+            float l = 0, r = 0;
+            if (play && pos < have) { l = st->pcm[pos * 2] / 32768.0f; r = st->pcm[pos * 2 + 1] / 32768.0f; pos++; }
+            L[i] = l; if (R) R[i] = r;
+        }
+        if (play) {
+            atomic_compare_exchange_strong(&st->pos, &pos0, pos);      /* a seek in between wins */
+            if (pos >= have && st->done) st->playing = 0;
+        }
+        return noErr;
+    }];
+    _engine = [AVAudioEngine new];
+    [_engine attachNode:src];
+    [_engine connect:src to:_engine.mainMixerNode format:fmt];
+    NSError *e = nil;
+    if ([_engine startAndReturnError:&e]) st->playing = 1;
+    else NSLog(@"ngplayer-quicklook: audio: %@", e);
+
+    __weak NGPreviewViewController *ws = self;
+    _wave.onSeek = ^(double p) { NGPreviewViewController *ss = ws; if (ss) { ss->_st->pos = (size_t)(p * ss->_st->frames); [ss tick]; } };
+    _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *t) { [ws tick]; }];
+    [self tick];
+}
+
+- (void)buildWithTitle:(NSString *)title sub:(NSString *)sub extra:(NSArray *)extra pattern:(NSAttributedString *)pat {
     NSView *v = self.view;
     NSTextField *t = label(title, 22, NSFontWeightBold, [NSColor whiteColor]);
     NSTextField *st = label(sub, 13, NSFontWeightMedium, [NSColor colorWithRed:0.36 green:0.78 blue:1 alpha:1]);
     NSTextField *ex = label([extra componentsJoinedByString:@"   "], 11, NSFontWeightRegular, [NSColor colorWithWhite:0.6 alpha:1]);
     [v addSubview:t]; [v addSubview:st]; [v addSubview:ex];
 
-    _play = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"play.fill" accessibilityDescription:@"Play"] target:self action:@selector(toggle:)];
+    _play = [NSButton buttonWithImage:[NSImage imageWithSystemSymbolName:@"pause.fill" accessibilityDescription:@"Pause"] target:self action:@selector(toggle:)];
     _play.bezelStyle = NSBezelStyleCircular;
     _play.translatesAutoresizingMaskIntoConstraints = NO;
-    _play.enabled = wav != nil;
     _wave = [NGWaveView new];
     _wave.translatesAutoresizingMaskIntoConstraints = NO;
-    _wave.peaks = peaks;
     _time = label(@"", 11, NSFontWeightRegular, [NSColor colorWithWhite:0.7 alpha:1]);
     _time.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
     [v addSubview:_play]; [v addSubview:_wave]; [v addSubview:_time];
-
-    if (wav) {
-        _player = [[AVAudioPlayer alloc] initWithData:wav error:nil];
-        [_player prepareToPlay];
-        __weak NGPreviewViewController *ws = self;
-        _wave.onSeek = ^(double p) { NGPreviewViewController *ss = ws; if (!ss) return; ss->_player.currentTime = p * ss->_player.duration; [ss tick]; };
-    }
-    [self tick];
 
     NSScrollView *sv = [NSScrollView new];
     sv.translatesAutoresizingMaskIntoConstraints = NO;
@@ -232,25 +256,28 @@ static NSData *wav_data(const int16_t *pcm, size_t frames) {
 static NSString *mmss(double s) { int i = (int)s; return [NSString stringWithFormat:@"%d:%02d", i / 60, i % 60]; }
 
 - (void)tick {
-    double d = _player.duration, c = _player.currentTime;
-    _wave.progress = d > 0 ? c / d : 0;
+    if (!_st) return;
     [_wave setNeedsDisplay:YES];
-    _time.stringValue = [NSString stringWithFormat:@"%@ / %@", mmss(c), mmss(d)];
-    _play.image = [NSImage imageWithSystemSymbolName:_player.playing ? @"pause.fill" : @"play.fill" accessibilityDescription:nil];
-    if (!_player.playing) { [_timer invalidate]; _timer = nil; }
+    _time.stringValue = [NSString stringWithFormat:@"%@ / %@%@", mmss((double)_st->pos / RATE), mmss((double)_st->frames / RATE), _st->done ? @"" : @"+"];
+    _play.image = [NSImage imageWithSystemSymbolName:_st->playing ? @"pause.fill" : @"play.fill" accessibilityDescription:nil];
 }
 
 - (void)toggle:(id)sender {
-    if (_player.playing) [_player pause];
-    else {
-        [_player play];
-        if (!_timer) _timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / 30 target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    }
+    if (!_st) return;
+    if (!_st->playing && _st->done && _st->pos >= _st->frames) _st->pos = 0;
+    _st->playing = !_st->playing;
     [self tick];
 }
 
 - (void)viewWillDisappear {
-    [_player stop];
+    if (_st) { _st->playing = 0; _st->cancel = 1; }
+    [_engine stop];
     [_timer invalidate]; _timer = nil;
+}
+
+- (void)dealloc {
+    [_timer invalidate];
+    [_engine stop];
+    if (_st) { free(_st->pcm); free(_st); }
 }
 @end

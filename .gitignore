@@ -3,3 +3,4 @@ build/
 *.bmp
 assets/soundfont/
 __pycache__/
+.DS_Store
