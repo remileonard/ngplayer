@@ -2114,6 +2114,7 @@ static int chip_kind(void) {
     if (h == 3) return 9;                                /* SC-88 */
     if (h == 4) return 10;                               /* MU80 */
     if (h == 2) return 6;                                /* SC-55 */
+    if (!g_song) return 0;
     return chip_kind_song(g_song);
 }
 #include "card3d.inc"

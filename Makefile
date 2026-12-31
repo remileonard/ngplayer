@@ -1,12 +1,14 @@
 # ngPlayer - Makefile
 CC      ?= gcc
 CFLAGS  ?= -O2
-SDL_CFLAGS ?= $(shell sdl2-config --cflags)
+SDL_CFLAGS ?= $(shell sdl2-config --cflags) $(if $(filter Darwin,$(shell uname -s)),-I$(shell sdl2-config --prefix)/include)
 SDL_LIBS   ?= $(shell sdl2-config --libs)
 CFLAGS  += -w -Isrc -Isrc/core -Ibuild $(SDL_CFLAGS)
 LIBS     = $(SDL_LIBS) -lm $(if $(filter Linux,$(shell uname -s)),-lasound) $(if $(filter Darwin,$(shell uname -s)),-framework CoreMIDI -framework CoreFoundation)
 CORE     = $(addprefix src/core/,replay.c mod_load.c s3m_load.c stm_load.c ptm_load.c ult_load.c s669_load.c mtm_load.c asylum_load.c amf_load.c dsm_load.c sfx_load.c ahx.c med_load.c psm_load.c far_load.c mdl_load.c xm_load.c dbm_load.c xm_replay.c it_load.c dtm_load.c okt_load.c tp_common.c tp_2x3x.c tp_4x.c tp_5x6x.c aon.c sa.c fc.c bp.c sd1.c sd2.c umx.c gdm_load.c opl_replay.c opl/opl3.c ym7128b/YM7128B_emu.c adgold.c a2m_unpack.c a2m_load.c a2m_replay.c herad.c rad.c lds.c it_replay.c it_unpack.c period.c dmf_load.c dmf_replay.c tfmx_load.c tfmx_replay.c midi.c midi_hw.c ml_load.c ml_tables.c ml_play.c ml_effects.c ml_parteffects.c ml_waveeffects.c ml_replay.c)
 SRC      = src/main.c src/gfx_gl.c src/song.c src/net.c $(CORE)
+MAC_SRC  = $(if $(filter Darwin,$(shell uname -s)),macos/macos_glue.m)
+MAC_LIBS = $(if $(filter Darwin,$(shell uname -s)),-framework Cocoa -framework AVKit -framework MediaPlayer)
 PREFIX  ?= /usr/local
 
 all: build/ngplayer
@@ -20,9 +22,9 @@ build/version.h: FORCE
 
 FORCE:
 
-build/ngplayer: $(SRC) build/version.h $(wildcard src/*.h src/*.inc src/core/*.h)
+build/ngplayer: $(SRC) $(MAC_SRC) build/version.h $(wildcard src/*.h src/*.inc src/core/*.h)
 	@mkdir -p build
-	$(CC) $(CFLAGS) -o $@ $(SRC) $(LIBS)
+	$(CC) $(CFLAGS) -o $@ $(SRC) $(MAC_SRC) $(LIBS) $(MAC_LIBS)
 
 # Hilfswerkzeug: Modul -> WAV (ohne SDL, fuer Tests)
 build/ngrender: tools/render.c $(CORE)
@@ -59,6 +61,20 @@ windows-zip: build/win/ngplayer.exe
 	cd build/win/zip && rm -f ../../../dist/ngPlayer-$(VERSION)-windows-x64.zip && zip -qr9 ../../../dist/ngPlayer-$(VERSION)-windows-x64.zip ngPlayer
 
 .PHONY: windows windows-zip
+
+# macOS: build/mac/ngPlayer.app (SDL, the SoundFont and the Quick Look extension inside) and dist/ngPlayer-<version>-macos-<arch>.dmg
+macos-app:
+	sh macos/build-app.sh
+macos-dmg:
+	sh macos/build-app.sh dmg
+
+# the Quick Look preview extension (no SDL): module info, first pattern, waveform and playback
+build/ngplayer-quicklook: macos/quicklook/PreviewViewController.m src/song.c $(CORE) $(wildcard src/*.h src/core/*.h)
+	@mkdir -p build
+	$(CC) -O2 -w -fobjc-arc -fapplication-extension -Isrc -Isrc/core -Ibuild -o $@ macos/quicklook/PreviewViewController.m src/song.c $(CORE) \
+		-e _NSExtensionMain -lm -framework Cocoa -framework Quartz -framework AVFoundation -framework CoreMIDI -framework CoreFoundation
+
+.PHONY: macos-app macos-dmg
 
 install: build/ngplayer
 	install -Dm755 build/ngplayer $(DESTDIR)$(PREFIX)/bin/ngplayer
